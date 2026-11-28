@@ -1,0 +1,194 @@
+import * as cheerio from 'cheerio';
+import { HealthStatus } from '@/types/database';
+
+export interface ExtractedLink {
+  label: string;
+  url: string;
+}
+
+export interface ScanResult {
+  final_url: string;
+  status_code: number | null;
+  health_status: HealthStatus;
+  issue_reason: string | null;
+  response_time_ms: number;
+}
+
+const UNAVAILABLE_PHRASES = [
+  'out of stock',
+  'sold out',
+  'currently unavailable',
+  'no longer available',
+  'this video isn\'t available',
+  'video unavailable',
+  'page not found',
+  '404 not found',
+  'offer has expired',
+  'campaign has ended',
+];
+
+const BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+/**
+ * 1. Scrapes outbound links from a bio hub URL (e.g. Linktree, Beacons, personal site)
+ */
+export async function extractLinksFromBioPage(pageUrl: string): Promise<ExtractedLink[]> {
+  const normalizedUrl = pageUrl.startsWith('http') ? pageUrl : `https://${pageUrl}`;
+  const baseUrl = new URL(normalizedUrl);
+
+  const response = await fetch(normalizedUrl, {
+    headers: BROWSER_HEADERS,
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch bio page (HTTP ${response.status})`);
+  }
+
+  const html = await response.text();
+  const $ = cheerio.load(html);
+  const seenUrls = new Set<string>();
+  const extracted: ExtractedLink[] = [];
+
+  $('a[href]').each((_, element) => {
+    const rawHref = $(element).attr('href')?.trim();
+    if (!rawHref) return;
+
+    // Skip anchors, mailto, tel, and javascript links
+    if (
+      rawHref.startsWith('#') ||
+      rawHref.startsWith('mailto:') ||
+      rawHref.startsWith('tel:') ||
+      rawHref.startsWith('javascript:')
+    ) {
+      return;
+    }
+
+    try {
+      const resolved = new URL(rawHref, baseUrl.origin);
+
+      // Ignore internal platform links (e.g., linktr.ee privacy/login links)
+      if (resolved.hostname === baseUrl.hostname) return;
+
+      const cleanUrl = resolved.toString();
+      if (seenUrls.has(cleanUrl)) return;
+      seenUrls.add(cleanUrl);
+
+      // Extract readable button text
+      const rawText = $(element).text().replace(/\s+/g, ' ').trim();
+      const label = rawText.length > 0 && rawText.length <= 100 ? rawText : resolved.hostname;
+
+      extracted.push({ label, url: cleanUrl });
+    } catch {
+      // Ignore malformed URLs
+    }
+  });
+
+  return extracted;
+}
+
+/**
+ * 2. Scans an individual destination URL for HTTP errors, bad redirects, and out-of-stock text
+ */
+export async function checkLinkHealth(targetUrl: string): Promise<ScanResult> {
+  const startTime = Date.now();
+
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: BROWSER_HEADERS,
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const responseTimeMs = Date.now() - startTime;
+    const statusCode = response.status;
+    const finalUrl = response.url || targetUrl;
+
+    // Check 1: Broken HTTP status (404, 410, 500, etc.)
+    if (statusCode >= 400) {
+      // Note: Some stores return 403 to bots; mark 403/429 as warning instead of hard broken
+      if (statusCode === 403 || statusCode === 429) {
+        return {
+          final_url: finalUrl,
+          status_code: statusCode,
+          health_status: 'warning',
+          issue_reason: `Bot protection / rate limit (HTTP ${statusCode})`,
+          response_time_ms: responseTimeMs,
+        };
+      }
+
+      return {
+        final_url: finalUrl,
+        status_code: statusCode,
+        health_status: 'broken',
+        issue_reason: `HTTP Error ${statusCode}`,
+        response_time_ms: responseTimeMs,
+      };
+    }
+
+    // Check 2: Suspicious redirect from a deep product/song path to a root homepage
+    const originalParsed = new URL(targetUrl);
+    const finalParsed = new URL(finalUrl);
+    if (
+      originalParsed.pathname.length > 12 &&
+      (finalParsed.pathname === '/' || finalParsed.pathname === '')
+    ) {
+      return {
+        final_url: finalUrl,
+        status_code: statusCode,
+        health_status: 'warning',
+        issue_reason: 'Redirected to homepage (product or page may have moved)',
+        response_time_ms: responseTimeMs,
+      };
+    }
+
+    // Check 3: Scan visible page text for "Out of Stock" / "Video Unavailable" phrases
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('text/html')) {
+      const html = await response.text();
+      const $ = cheerio.load(html);
+      $('script, style, noscript').remove();
+      const bodyText = $('body').text().toLowerCase().replace(/\s+/g, ' ');
+
+      const matchedPhrase = UNAVAILABLE_PHRASES.find((phrase) => bodyText.includes(phrase));
+      if (matchedPhrase) {
+        return {
+          final_url: finalUrl,
+          status_code: statusCode,
+          health_status: 'warning',
+          issue_reason: `Detected "${matchedPhrase}" on page`,
+          response_time_ms: responseTimeMs,
+        };
+      }
+    }
+
+    // Everything passed
+    return {
+      final_url: finalUrl,
+      status_code: statusCode,
+      health_status: 'healthy',
+      issue_reason: null,
+      response_time_ms: responseTimeMs,
+    };
+  } catch (err) {
+    const responseTimeMs = Date.now() - startTime;
+    const message =
+      err instanceof Error && err.name === 'TimeoutError'
+        ? 'Request timed out (>12s)'
+        : 'Connection failed or invalid domain';
+
+    return {
+      final_url: targetUrl,
+      status_code: null,
+      health_status: 'broken',
+      issue_reason: message,
+      response_time_ms: responseTimeMs,
+    };
+  }
+}
