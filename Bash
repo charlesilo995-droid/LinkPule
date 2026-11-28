@@ -1,0 +1,6 @@
+git init
+git add .
+git commit -m "chore: initial Next.js setup, folder structure, and TypeScript types"
+git branch -M main
+git remote add origin https://github.com/YOUR_USERNAME/linkpulse.git
+git push -u origin main
